@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
 # laravel\-rust\-auth\-guard
 
-Auth security primitives for Laravel for Rust: trusted\-proxy\-aware `RealClientIp` extractor, open\-redirect\-proof `SafeRedirect`, 60s/5\-per\-hour `ResendCooldown`, wildcard `TrustedOrigins`, and secret/PII error & tracing redaction\.
+Auth security primitives for Laravel for Rust: trusted\-proxy\-aware RealClientIp extractor, open\-redirect\-proof SafeRedirect, 60s/5\-per\-hour ResendCooldown, wildcard TrustedOrigins, and secret/PII error &amp; tracing redaction\.
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
