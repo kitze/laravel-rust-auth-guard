@@ -1,0 +1,28 @@
+[package]
+name = "laravel-rust-auth-guard"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-auth-guard"
+readme = "README.md"
+description = "Auth security primitives for Laravel for Rust: trusted-proxy-aware RealClientIp extractor, open-redirect-proof SafeRedirect, 60s/5-per-hour ResendCooldown, wildcard TrustedOrigins, and secret/PII error & tracing redaction."
+keywords = ["laravel", "auth", "security", "redirect", "redaction"]
+categories = ["web-programming", "authentication"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+http = "1"
+ipnet = "2"
+laravel-rust = { version = "0.2.0", default-features = false }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+url = "2"
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
