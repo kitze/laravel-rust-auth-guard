@@ -220,7 +220,13 @@ fn parse_pattern(raw: &str) -> Option<OriginPattern> {
             if host_lower.is_empty() || host_lower.contains('*') {
                 return None;
             }
-            HostPattern::Exact(host_lower)
+            // Canonicalize via `url::Url` so IPv6 literals keep canonical bracketed form (`[::1]`)
+            // matching `Url::host_str()` in `is_trusted`.
+            let canonical_host = Url::parse(&format!("{scheme}://{host_lower}"))
+                .ok()?
+                .host_str()?
+                .to_ascii_lowercase();
+            HostPattern::Exact(canonical_host)
         };
 
         let port = match port_part {
@@ -247,8 +253,10 @@ fn parse_pattern(raw: &str) -> Option<OriginPattern> {
 }
 
 fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let host = &authority[..=end];
+        let after = &authority[end + 1..];
         if after.is_empty() {
             Some((host, None))
         } else {

@@ -53,8 +53,8 @@ impl TrustedProxyConfig {
     pub const fn none() -> Self {
         Self {
             mode: ProxyTrustMode::None,
-            trust_cf_connecting_ip: true,
-            trust_x_real_ip: true,
+            trust_cf_connecting_ip: false,
+            trust_x_real_ip: false,
             trust_x_forwarded_for: true,
         }
     }
@@ -77,8 +77,8 @@ impl TrustedProxyConfig {
     pub const fn trust_all() -> Self {
         Self {
             mode: ProxyTrustMode::All,
-            trust_cf_connecting_ip: true,
-            trust_x_real_ip: true,
+            trust_cf_connecting_ip: false,
+            trust_x_real_ip: false,
             trust_x_forwarded_for: true,
         }
     }
@@ -92,8 +92,8 @@ impl TrustedProxyConfig {
             } else {
                 ProxyTrustMode::Networks(networks)
             },
-            trust_cf_connecting_ip: true,
-            trust_x_real_ip: true,
+            trust_cf_connecting_ip: false,
+            trust_x_real_ip: false,
             trust_x_forwarded_for: true,
         }
     }
@@ -335,7 +335,6 @@ fn private_and_loopback_networks() -> Vec<IpNet> {
         "10.0.0.0/8".parse().expect("valid CIDR"),
         "172.16.0.0/12".parse().expect("valid CIDR"),
         "192.168.0.0/16".parse().expect("valid CIDR"),
-        "100.64.0.0/10".parse().expect("valid CIDR"),
         "::1/128".parse().expect("valid CIDR"),
         "fc00::/7".parse().expect("valid CIDR"),
     ]

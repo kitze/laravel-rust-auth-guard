@@ -21,9 +21,23 @@ static CREDENTIALED_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid credentialed URL regex")
 });
 
+static SENSITIVE_DQ_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(\b(?:code|state|access_token|refresh_token|token|key|api_key|apiKey|client_secret|clientSecret|password|secret|email)"?\s*[:=]\s*")([^"\\]|\\.)*""#,
+    )
+    .expect("valid double-quoted sensitive field regex")
+});
+
+static SENSITIVE_SQ_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(\b(?:code|state|access_token|refresh_token|token|key|api_key|apiKey|client_secret|clientSecret|password|secret|email)'?\s*[:=]\s*')([^'\\]|\\.)*'"#,
+    )
+    .expect("valid single-quoted sensitive field regex")
+});
+
 static SENSITIVE_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(\b(?:code|state|access_token|refresh_token|token|key|api_key|apiKey|client_secret|clientSecret|password|secret|email)["']?\s*[:=]\s*["']?)[^&\s"',}]+"#,
+        r#"(?i)(\b(?:code|state|access_token|refresh_token|token|key|api_key|apiKey|client_secret|clientSecret|password|secret|email)["']?\s*[:=]\s*)[^&\s"',}]+"#,
     )
     .expect("valid sensitive field regex")
 });
@@ -43,7 +57,9 @@ pub fn redact_error_text(text: &str) -> String {
     let step1 = TOKEN_PREFIX_RE.replace_all(text, "[redacted]");
     let step2 = AUTH_HEADER_RE.replace_all(&step1, "[redacted]");
     let step3 = CREDENTIALED_URL_RE.replace_all(&step2, "$1://[redacted]@");
-    let step4 = SENSITIVE_FIELD_RE.replace_all(&step3, "${1}[redacted]");
+    let step4a = SENSITIVE_DQ_FIELD_RE.replace_all(&step3, r#"${1}[redacted]""#);
+    let step4b = SENSITIVE_SQ_FIELD_RE.replace_all(&step4a, "${1}[redacted]'");
+    let step4 = SENSITIVE_FIELD_RE.replace_all(&step4b, "${1}[redacted]");
     EMAIL_RE
         .replace_all(&step4, "[redacted-email]")
         .into_owned()

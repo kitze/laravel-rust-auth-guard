@@ -16,6 +16,8 @@ pub const DEFAULT_RESEND_MAX_PER_HOUR: usize = 5;
 /// Default rolling window duration in seconds (3,600 seconds = 1 hour).
 pub const DEFAULT_RESEND_WINDOW_SECS: u64 = 3_600;
 
+const MAX_IN_MEMORY_SUBJECTS: usize = 10_000;
+
 /// Errors returned when a resend request is throttled or invalid.
 #[derive(Debug, Clone, thiserror::Error, Status)]
 #[non_exhaustive]
@@ -143,11 +145,13 @@ pub fn evaluate_resend_status(
     now_ms: i64,
     config: &ResendCooldownConfig,
 ) -> ResendStatus {
-    let recent = recent_send_timestamps_ms(timestamps_ms, now_ms, config.window_secs);
+    let retention_secs = config.window_secs.max(config.cooldown_secs);
+    let retained = recent_send_timestamps_ms(timestamps_ms, now_ms, retention_secs);
+    let recent = recent_send_timestamps_ms(&retained, now_ms, config.window_secs);
     let cooldown_ms = i64::try_from(config.cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
     let window_ms = i64::try_from(config.window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
 
-    let cooldown_ends_at = recent
+    let cooldown_ends_at = retained
         .last()
         .map(|&last_ts| last_ts.saturating_add(cooldown_ms));
 
@@ -285,14 +289,37 @@ impl ResendCooldown {
     /// Deterministic variant of [`Self::record_send`] accepting an explicit `now_ms` timestamp.
     pub async fn record_send_at(&self, key: &str, now_ms: i64) -> laravel::Result<ResendStatus> {
         let storage_key = self.storage_key(key)?;
-        let mut recent = recent_send_timestamps_ms(
-            &self.load_timestamps(&storage_key).await?,
-            now_ms,
-            self.config.window_secs,
-        );
-        recent.push(now_ms);
-        self.save_timestamps(&storage_key, &recent).await?;
-        Ok(evaluate_resend_status(&recent, now_ms, &self.config))
+        let retention_secs = self.config.window_secs.max(self.config.cooldown_secs);
+        match &self.backend {
+            ResendBackend::Memory(map) => {
+                let mut guard = map.lock().unwrap_or_else(|poison| poison.into_inner());
+                prune_memory_map(&mut guard, now_ms, retention_secs);
+                let existing = guard.get(&storage_key).cloned().unwrap_or_default();
+                let mut retained = recent_send_timestamps_ms(&existing, now_ms, retention_secs);
+                retained.push(now_ms);
+                let updated = evaluate_resend_status(&retained, now_ms, &self.config);
+                if guard.contains_key(&storage_key) || guard.len() < MAX_IN_MEMORY_SUBJECTS {
+                    guard.insert(storage_key, retained);
+                }
+                Ok(updated)
+            }
+            ResendBackend::Cache => {
+                let lock = cache::lock(&format!("{storage_key}:lock"), Duration::from_secs(5))?;
+                let config = self.config.clone();
+                lock.block(Duration::from_secs(2))
+                    .get(|| async move {
+                        let existing: Vec<i64> =
+                            cache::get(&storage_key).await?.unwrap_or_default();
+                        let mut retained =
+                            recent_send_timestamps_ms(&existing, now_ms, retention_secs);
+                        retained.push(now_ms);
+                        cache::put(&storage_key, &retained, Duration::from_secs(retention_secs))
+                            .await?;
+                        Ok(evaluate_resend_status(&retained, now_ms, &config))
+                    })
+                    .await
+            }
+        }
     }
 
     /// Checks whether `key` may resend and, if allowed, records the send in one step.
@@ -310,9 +337,11 @@ impl ResendCooldown {
         now_ms: i64,
     ) -> laravel::Result<ResendStatus> {
         let storage_key = self.storage_key(key)?;
+        let retention_secs = self.config.window_secs.max(self.config.cooldown_secs);
         match &self.backend {
             ResendBackend::Memory(map) => {
                 let mut guard = map.lock().unwrap_or_else(|poison| poison.into_inner());
+                prune_memory_map(&mut guard, now_ms, retention_secs);
                 let existing = guard.get(&storage_key).cloned().unwrap_or_default();
                 let current = evaluate_resend_status(&existing, now_ms, &self.config);
                 if !current.can_resend {
@@ -322,28 +351,51 @@ impl ResendCooldown {
                     }
                     .into());
                 }
-                let mut next =
-                    recent_send_timestamps_ms(&existing, now_ms, self.config.window_secs);
+                if !guard.contains_key(&storage_key) && guard.len() >= MAX_IN_MEMORY_SUBJECTS {
+                    return Err(ResendCooldownError::Throttled {
+                        message: "Too many active resend cooldown subjects; please retry later."
+                            .into(),
+                        status: ResendStatus {
+                            can_resend: false,
+                            can_resend_at: None,
+                            retry_after_secs: Some(self.config.cooldown_secs),
+                            max_per_hour: self.config.max_per_hour,
+                            sends_in_last_hour: 0,
+                            message:
+                                "Too many active resend cooldown subjects; please retry later."
+                                    .into(),
+                        },
+                    }
+                    .into());
+                }
+                let mut next = recent_send_timestamps_ms(&existing, now_ms, retention_secs);
                 next.push(now_ms);
                 let updated = evaluate_resend_status(&next, now_ms, &self.config);
                 guard.insert(storage_key, next);
                 Ok(updated)
             }
             ResendBackend::Cache => {
-                let existing = self.load_timestamps(&storage_key).await?;
-                let current = evaluate_resend_status(&existing, now_ms, &self.config);
-                if !current.can_resend {
-                    return Err(ResendCooldownError::Throttled {
-                        message: current.message.clone(),
-                        status: current,
-                    }
-                    .into());
-                }
-                let mut next =
-                    recent_send_timestamps_ms(&existing, now_ms, self.config.window_secs);
-                next.push(now_ms);
-                self.save_timestamps(&storage_key, &next).await?;
-                Ok(evaluate_resend_status(&next, now_ms, &self.config))
+                let lock = cache::lock(&format!("{storage_key}:lock"), Duration::from_secs(5))?;
+                let config = self.config.clone();
+                lock.block(Duration::from_secs(2))
+                    .get(|| async move {
+                        let existing: Vec<i64> =
+                            cache::get(&storage_key).await?.unwrap_or_default();
+                        let current = evaluate_resend_status(&existing, now_ms, &config);
+                        if !current.can_resend {
+                            return Err(ResendCooldownError::Throttled {
+                                message: current.message.clone(),
+                                status: current,
+                            }
+                            .into());
+                        }
+                        let mut next = recent_send_timestamps_ms(&existing, now_ms, retention_secs);
+                        next.push(now_ms);
+                        cache::put(&storage_key, &next, Duration::from_secs(retention_secs))
+                            .await?;
+                        Ok(evaluate_resend_status(&next, now_ms, &config))
+                    })
+                    .await
             }
         }
     }
@@ -386,22 +438,14 @@ impl ResendCooldown {
             }
         }
     }
+}
 
-    async fn save_timestamps(&self, storage_key: &str, timestamps: &[i64]) -> laravel::Result<()> {
-        match &self.backend {
-            ResendBackend::Memory(map) => {
-                let mut guard = map.lock().unwrap_or_else(|poison| poison.into_inner());
-                guard.insert(storage_key.to_owned(), timestamps.to_vec());
-                Ok(())
-            }
-            ResendBackend::Cache => {
-                let ttl =
-                    Duration::from_secs(self.config.window_secs.max(self.config.cooldown_secs));
-                cache::put(storage_key, &timestamps.to_vec(), ttl).await?;
-                Ok(())
-            }
-        }
-    }
+fn prune_memory_map(map: &mut HashMap<String, Vec<i64>>, now_ms: i64, retention_secs: u64) {
+    let retention_ms = i64::try_from(retention_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    map.retain(|_, timestamps| {
+        timestamps.retain(|&ts| ts <= now_ms && now_ms.saturating_sub(ts) < retention_ms);
+        !timestamps.is_empty()
+    });
 }
 
 fn now_ms() -> i64 {

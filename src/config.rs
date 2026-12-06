@@ -14,11 +14,16 @@ pub struct AuthGuardConfig {
     pub trusted_proxies_raw: String,
 
     /// Whether to inspect `CF-Connecting-IP` when the immediate peer is a trusted proxy.
-    #[env("AUTH_GUARD_TRUST_CF_CONNECTING_IP", default = true)]
+    ///
+    /// Disabled by default (opt-in only when traffic is guaranteed to enter through Cloudflare or a
+    /// proxy that overwrites/strips `CF-Connecting-IP`).
+    #[env("AUTH_GUARD_TRUST_CF_CONNECTING_IP", default = false)]
     pub trust_cf_connecting_ip: bool,
 
     /// Whether to inspect `X-Real-IP` when the immediate peer is a trusted proxy.
-    #[env("AUTH_GUARD_TRUST_X_REAL_IP", default = true)]
+    ///
+    /// Disabled by default (opt-in only when your trusted proxy overwrites/strips `X-Real-IP`).
+    #[env("AUTH_GUARD_TRUST_X_REAL_IP", default = false)]
     pub trust_x_real_ip: bool,
 
     /// Whether to inspect `X-Forwarded-For` (right-to-left) when the peer is a trusted proxy.

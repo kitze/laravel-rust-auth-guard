@@ -19,6 +19,7 @@ fn create_app() -> Application {
         .with_envs([
             ("CACHE_STORE", "memory"),
             ("AUTH_GUARD_TRUSTED_PROXIES", "*"),
+            ("AUTH_GUARD_TRUST_CF_CONNECTING_IP", "true"),
             (
                 "AUTH_GUARD_TRUSTED_ORIGINS",
                 "https://app.example.com,https://*.preview.example.com,chrome-extension://*,myapp://*",
@@ -70,16 +71,33 @@ fn real_client_ip_prevents_spoofing_and_walks_xff_right_to_left() {
         untrusted_peer
     );
 
-    // 3. Behind a trusted private proxy, CF-Connecting-IP wins when enabled.
+    // 3. By default, CF-Connecting-IP and X-Real-IP are OFF (opt-in) so generic proxies
+    //    (nginx/Caddy/Traefik) cannot have their client IP spoofed via forwarded single-value headers.
     assert_eq!(
         RealClientIp::from_headers(&headers, Some(trusted_peer), &private).ip(),
+        "203.0.113.55".parse::<IpAddr>().unwrap()
+    );
+
+    // 3b. CGNAT / Tailscale range (100.64.0.0/10) is NOT implicitly trusted by `private_networks()`.
+    let cgnat_peer: IpAddr = "100.64.0.10".parse().unwrap();
+    assert_eq!(
+        RealClientIp::from_headers(&headers, Some(cgnat_peer), &private).ip(),
+        cgnat_peer
+    );
+
+    // 3c. When explicitly opted in, CF-Connecting-IP and X-Real-IP take precedence.
+    let mut private_with_cf_and_real = private.clone();
+    private_with_cf_and_real.trust_cf_connecting_ip = true;
+    private_with_cf_and_real.trust_x_real_ip = true;
+    assert_eq!(
+        RealClientIp::from_headers(&headers, Some(trusted_peer), &private_with_cf_and_real).ip(),
         "198.51.100.7".parse::<IpAddr>().unwrap()
     );
 
-    // 4. Without CF-Connecting-IP, X-Real-IP is used.
+    // 4. Without CF-Connecting-IP, X-Real-IP is used when explicitly enabled.
     headers.remove("cf-connecting-ip");
     assert_eq!(
-        RealClientIp::from_headers(&headers, Some(trusted_peer), &private).ip(),
+        RealClientIp::from_headers(&headers, Some(trusted_peer), &private_with_cf_and_real).ip(),
         "203.0.113.9".parse::<IpAddr>().unwrap()
     );
 
@@ -405,5 +423,47 @@ async fn service_provider_integrates_extractor_safe_redirect_and_cache_cooldown(
     assert!(origins.is_trusted("chrome-extension://abcdef"));
     assert!(!origins.is_trusted("https://attacker.org"));
 
+    // Concurrent cache-backed check_and_record must serialize via cache lock (at most 1 winner).
+    let (r1, r2, r3, r4) = tokio::join!(
+        cooldown.check_and_record("race_user"),
+        cooldown.check_and_record("race_user"),
+        cooldown.check_and_record("race_user"),
+        cooldown.check_and_record("race_user"),
+    );
+    let ok_count = [&r1, &r2, &r3, &r4].iter().filter(|r| r.is_ok()).count();
+    assert_eq!(ok_count, 1, "exactly one concurrent resend must succeed");
+
     Ok(())
+}
+
+#[test]
+fn redacts_quoted_secrets_with_spaces_and_ampersands_and_matches_ipv6_origins_and_long_cooldowns() {
+    let scrubbed_dq = redact_error_text(r#"password="correct horse battery staple" next=ok"#);
+    assert!(!scrubbed_dq.contains("horse"));
+    assert!(!scrubbed_dq.contains("staple"));
+    assert!(scrubbed_dq.contains(r#"password="[redacted]""#));
+    assert!(scrubbed_dq.contains("next=ok"));
+
+    let scrubbed_json = redact_error_text(r#"{"password":"abc&remainingSecret","ok":true}"#);
+    assert!(!scrubbed_json.contains("remainingSecret"));
+    assert!(scrubbed_json.contains(r#""password":"[redacted]""#));
+    assert!(scrubbed_json.contains(r#""ok":true"#));
+
+    let scrubbed_sq = redact_error_text("secret='part one & part two' done=1");
+    assert!(!scrubbed_sq.contains("part two"));
+    assert!(scrubbed_sq.contains("secret='[redacted]'"));
+
+    // IPv6 trusted origin patterns match canonical bracketed Url::host_str().
+    let ipv6_origins = TrustedOrigins::new(["http://[::1]:3000", "https://[2001:db8::1]"]);
+    assert!(ipv6_origins.is_trusted("http://[::1]:3000"));
+    assert!(ipv6_origins.is_trusted("http://[0:0::1]:3000"));
+    assert!(ipv6_origins.is_trusted("https://[2001:db8::1]"));
+    assert!(!ipv6_origins.is_trusted("http://[::1]:4000"));
+
+    // Cooldown longer than rolling window remains enforced after window_secs elapses.
+    let cfg = ResendCooldownConfig::new(120, 5, 60);
+    let t0 = 1_700_000_000_000_i64;
+    let status = evaluate_resend_status(&[t0], t0 + 60_000, &cfg);
+    assert!(!status.can_resend);
+    assert_eq!(status.retry_after_secs, Some(60));
 }
