@@ -189,7 +189,12 @@ impl RealClientIp {
             (ProxyTrustMode::None, _) => false,
             (ProxyTrustMode::All, _) => true,
             (ProxyTrustMode::Networks(_), Some(ip)) => config.is_trusted_proxy(ip),
-            (ProxyTrustMode::Networks(_), None) => false,
+            (ProxyTrustMode::Networks(_), None) => {
+                tracing::warn!(
+                    "RealClientIp configured with ProxyTrustMode::Networks, but ConnectInfo/peer IP is missing; failing closed to 0.0.0.0"
+                );
+                false
+            }
         };
 
         if !peer_is_trusted {
@@ -290,6 +295,8 @@ fn resolve_x_forwarded_for(
     // Walk from right to left (closest hop first) and stop at the first hop that is NOT a trusted
     // proxy. When `TrustMode::All`, treat only the immediate peer IP as a proxy hop so a spoofed
     // left-hand entry cannot override the rightmost client IP added by the edge proxy.
+    // If every entry in XFF is a trusted proxy, return `None` so callers fail closed to `peer`
+    // rather than trusting an attacker-controlled leftmost entry.
     let is_proxy_hop = |candidate: IpAddr| match &config.mode {
         ProxyTrustMode::All => Some(candidate) == peer,
         _ => config.is_trusted_proxy(candidate),
@@ -300,7 +307,6 @@ fn resolve_x_forwarded_for(
         .rev()
         .copied()
         .find(|candidate| !is_proxy_hop(*candidate))
-        .or_else(|| entries.first().copied())
 }
 
 /// Parses an IP address from a proxy header value, tolerating optional port (`203.0.113.5:1234`,

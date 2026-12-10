@@ -123,6 +123,62 @@ fn real_client_ip_prevents_spoofing_and_walks_xff_right_to_left() {
         RealClientIp::from_headers(&headers, Some(trusted_peer), &private).ip(),
         "203.0.113.55".parse::<IpAddr>().unwrap()
     );
+
+    // 8. When ALL X-Forwarded-For entries are trusted proxies, fail closed to `peer`
+    //    instead of returning the attacker-controlled leftmost entry!
+    let mut all_trusted_xff = HeaderMap::new();
+    all_trusted_xff.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("192.168.1.99, 10.0.0.5"),
+    );
+    assert_eq!(
+        RealClientIp::from_headers(&all_trusted_xff, Some(trusted_peer), &private).ip(),
+        trusted_peer
+    );
+}
+
+#[test]
+fn real_client_ip_warns_when_connect_info_is_missing_in_networks_mode() {
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    struct BufGuard(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for BufGuard {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for SharedBuf {
+        type Writer = BufGuard;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufGuard(Arc::clone(&self.0))
+        }
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.42"));
+    let private = TrustedProxyConfig::private_networks();
+
+    let sink = SharedBuf::default();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(sink.clone()),
+    );
+
+    let resolved = tracing::subscriber::with_default(subscriber, || {
+        RealClientIp::from_headers(&headers, None, &private)
+    });
+
+    assert_eq!(resolved.ip(), "0.0.0.0".parse::<IpAddr>().unwrap());
+    let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("WARN") && logged.contains("ProxyTrustMode::Networks"),
+        "expected tracing::warn! when ConnectInfo/peer is missing in Networks mode, got: {logged}"
+    );
 }
 
 #[test]
