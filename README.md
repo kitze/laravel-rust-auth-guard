@@ -201,7 +201,7 @@ Auth security primitives for Laravel for Rust: trusted\-proxy\-aware RealClientI
 
 # laravel-rust-auth-guard
 
-Auth security primitives for **Laravel for Rust** (`laravel-rust >= 0.2.0`), grounded in real Zero To Shipped & gifs.so hardening patterns.
+Auth security primitives for **Laravel for Rust** (`laravel-rust >= 0.3.0`), grounded in real Zero To Shipped & gifs.so hardening patterns.
 
 ## Features
 

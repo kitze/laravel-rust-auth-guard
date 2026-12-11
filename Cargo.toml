@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-auth-guard"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -15,7 +15,7 @@ categories = ["web-programming", "authentication"]
 axum = { version = "0.8", default-features = false }
 http = "1"
 ipnet = "2"
-laravel-rust = { version = "0.2.0", default-features = false }
+laravel-rust = { version = "0.3.0", default-features = false }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
