@@ -34,6 +34,11 @@ pub enum ResendCooldownError {
     #[error("invalid resend cooldown key: {0}")]
     #[status(422)]
     InvalidKey(String),
+
+    /// In-memory subject tracker has reached its maximum capacity of active subjects.
+    #[error("Too many active resend cooldown subjects; please retry later.")]
+    #[status(503)]
+    CapacityExceeded,
 }
 
 /// Configuration for [`ResendCooldown`].
@@ -157,8 +162,8 @@ pub fn evaluate_resend_status(
 
     let hourly_window_ends_at = if recent.len() >= config.max_per_hour {
         recent
-            .first()
-            .map(|&oldest_ts| oldest_ts.saturating_add(window_ms))
+            .get(recent.len() - config.max_per_hour)
+            .map(|&ts| ts.saturating_add(window_ms))
     } else {
         None
     };
@@ -293,14 +298,12 @@ impl ResendCooldown {
         match &self.backend {
             ResendBackend::Memory(map) => {
                 let mut guard = map.lock().unwrap_or_else(|poison| poison.into_inner());
-                prune_memory_map(&mut guard, now_ms, retention_secs);
+                ensure_memory_capacity(&mut guard, &storage_key, now_ms, retention_secs)?;
                 let existing = guard.get(&storage_key).cloned().unwrap_or_default();
                 let mut retained = recent_send_timestamps_ms(&existing, now_ms, retention_secs);
                 retained.push(now_ms);
                 let updated = evaluate_resend_status(&retained, now_ms, &self.config);
-                if guard.contains_key(&storage_key) || guard.len() < MAX_IN_MEMORY_SUBJECTS {
-                    guard.insert(storage_key, retained);
-                }
+                guard.insert(storage_key, retained);
                 Ok(updated)
             }
             ResendBackend::Cache => {
@@ -341,7 +344,6 @@ impl ResendCooldown {
         match &self.backend {
             ResendBackend::Memory(map) => {
                 let mut guard = map.lock().unwrap_or_else(|poison| poison.into_inner());
-                prune_memory_map(&mut guard, now_ms, retention_secs);
                 let existing = guard.get(&storage_key).cloned().unwrap_or_default();
                 let current = evaluate_resend_status(&existing, now_ms, &self.config);
                 if !current.can_resend {
@@ -351,23 +353,7 @@ impl ResendCooldown {
                     }
                     .into());
                 }
-                if !guard.contains_key(&storage_key) && guard.len() >= MAX_IN_MEMORY_SUBJECTS {
-                    return Err(ResendCooldownError::Throttled {
-                        message: "Too many active resend cooldown subjects; please retry later."
-                            .into(),
-                        status: ResendStatus {
-                            can_resend: false,
-                            can_resend_at: None,
-                            retry_after_secs: Some(self.config.cooldown_secs),
-                            max_per_hour: self.config.max_per_hour,
-                            sends_in_last_hour: 0,
-                            message:
-                                "Too many active resend cooldown subjects; please retry later."
-                                    .into(),
-                        },
-                    }
-                    .into());
-                }
+                ensure_memory_capacity(&mut guard, &storage_key, now_ms, retention_secs)?;
                 let mut next = recent_send_timestamps_ms(&existing, now_ms, retention_secs);
                 next.push(now_ms);
                 let updated = evaluate_resend_status(&next, now_ms, &self.config);
@@ -420,7 +406,7 @@ impl ResendCooldown {
         let trimmed = key.trim();
         if trimmed.is_empty() || trimmed.len() > 256 {
             return Err(ResendCooldownError::InvalidKey(
-                "key must be 1..=256 characters".into(),
+                "key must be 1..=256 UTF-8 bytes".into(),
             ));
         }
         Ok(format!("{}{trimmed}", self.config.cache_prefix))
@@ -438,6 +424,24 @@ impl ResendCooldown {
             }
         }
     }
+}
+
+fn ensure_memory_capacity(
+    map: &mut HashMap<String, Vec<i64>>,
+    storage_key: &str,
+    now_ms: i64,
+    retention_secs: u64,
+) -> Result<(), ResendCooldownError> {
+    if map.contains_key(storage_key) {
+        return Ok(());
+    }
+    if map.len() >= MAX_IN_MEMORY_SUBJECTS {
+        prune_memory_map(map, now_ms, retention_secs);
+    }
+    if map.len() >= MAX_IN_MEMORY_SUBJECTS {
+        return Err(ResendCooldownError::CapacityExceeded);
+    }
+    Ok(())
 }
 
 fn prune_memory_map(map: &mut HashMap<String, Vec<i64>>, now_ms: i64, retention_secs: u64) {

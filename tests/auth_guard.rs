@@ -1,5 +1,6 @@
-use std::io;
+use std::io::{self, Write};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use http::{HeaderMap, HeaderValue};
@@ -7,8 +8,8 @@ use laravel::prelude::*;
 use laravel::testing::prelude::*;
 use laravel_rust_auth_guard::{
     AuthGuardServiceProvider, RealClientIp, Redacted, RedactedError, RedactingMakeWriter,
-    ResendCooldown, ResendCooldownConfig, SafeRedirect, SafeRedirectError, TrustedOrigins,
-    TrustedProxyConfig, evaluate_resend_status, redact_error_text,
+    ResendCooldown, ResendCooldownConfig, ResendCooldownError, SafeRedirect, SafeRedirectError,
+    TrustedOrigins, TrustedProxyConfig, evaluate_resend_status, redact_error_text,
 };
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -116,11 +117,16 @@ fn real_client_ip_prevents_spoofing_and_walks_xff_right_to_left() {
         "203.0.113.55".parse::<IpAddr>().unwrap()
     );
 
-    // 7. Duplicate CF-Connecting-IP headers are rejected cleanly (falls through to XFF).
-    headers.append("cf-connecting-ip", HeaderValue::from_static("198.51.100.1"));
+    // 7. Duplicate CF-Connecting-IP headers are rejected cleanly even when CF-Connecting-IP is
+    //    explicitly trusted (positive control first, then duplicate falls through to XFF).
+    headers.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.1"));
+    assert_eq!(
+        RealClientIp::from_headers(&headers, Some(trusted_peer), &private_with_cf_and_real).ip(),
+        "198.51.100.1".parse::<IpAddr>().unwrap()
+    );
     headers.append("cf-connecting-ip", HeaderValue::from_static("198.51.100.2"));
     assert_eq!(
-        RealClientIp::from_headers(&headers, Some(trusted_peer), &private).ip(),
+        RealClientIp::from_headers(&headers, Some(trusted_peer), &private_with_cf_and_real).ip(),
         "203.0.113.55".parse::<IpAddr>().unwrap()
     );
 
@@ -522,4 +528,300 @@ fn redacts_quoted_secrets_with_spaces_and_ampersands_and_matches_ipv6_origins_an
     let status = evaluate_resend_status(&[t0], t0 + 60_000, &cfg);
     assert!(!status.can_resend);
     assert_eq!(status.retry_after_secs, Some(60));
+}
+
+#[test]
+fn resend_cooldown_retry_time_accounts_for_history_exceeding_max_per_hour() {
+    let cfg = ResendCooldownConfig::new(60, 5, 3_600);
+    let t0 = 1_700_000_000_000_i64;
+    let m = 60_000_i64;
+    // 6 sends at minutes 0, 1, 2, 3, 4, 5 with max_per_hour = 5.
+    // Minute 0 expiring at minute 60 still leaves 5 sends [1, 2, 3, 4, 5].
+    // Next available slot is minute 61 (when minute 1 expires, leaving 4 sends).
+    let six_sends = [t0, t0 + m, t0 + 2 * m, t0 + 3 * m, t0 + 4 * m, t0 + 5 * m];
+
+    let at_min_10 = evaluate_resend_status(&six_sends, t0 + 10 * m, &cfg);
+    assert!(!at_min_10.can_resend);
+    assert_eq!(at_min_10.sends_in_last_hour, 6);
+    assert_eq!(at_min_10.retry_after_secs, Some(51 * 60));
+
+    // At minute 60 (just 1 minute before availability): still blocked (5 sends remain).
+    let at_min_60 = evaluate_resend_status(&six_sends, t0 + 60 * m, &cfg);
+    assert!(!at_min_60.can_resend);
+    assert_eq!(at_min_60.sends_in_last_hour, 5);
+    assert_eq!(at_min_60.retry_after_secs, Some(60));
+
+    // At 1ms before minute 61: still blocked.
+    let before_61 = evaluate_resend_status(&six_sends, t0 + 61 * m - 1, &cfg);
+    assert!(!before_61.can_resend);
+
+    // Exactly at minute 61: allowed (4 sends remain).
+    let at_min_61 = evaluate_resend_status(&six_sends, t0 + 61 * m, &cfg);
+    assert!(at_min_61.can_resend);
+    assert_eq!(at_min_61.sends_in_last_hour, 4);
+}
+
+#[tokio::test]
+async fn resend_cooldown_in_memory_enforces_capacity_and_reclaims_expired_subjects() {
+    let cooldown = ResendCooldown::in_memory(ResendCooldownConfig::default());
+    let t0 = 1_700_000_000_000_i64;
+
+    // Prepopulate to MAX_IN_MEMORY_SUBJECTS (10_000).
+    for i in 0..10_000 {
+        cooldown
+            .record_send_at(&format!("subj_{i}"), t0)
+            .await
+            .unwrap();
+    }
+
+    // Existing subject can still be updated at capacity.
+    let updated = cooldown
+        .record_send_at("subj_0", t0 + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(updated.sends_in_last_hour, 2);
+
+    // New subject at full active capacity must return CapacityExceeded from both record_send_at
+    // and check_and_record_at (never reporting Ok without persisting!).
+    let err_rec = cooldown
+        .record_send_at("subj_overflow", t0 + 2_000)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_rec.downcast_ref::<ResendCooldownError>(),
+        Some(ResendCooldownError::CapacityExceeded)
+    ));
+    let err_chk = cooldown
+        .check_and_record_at("subj_overflow", t0 + 2_000)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_chk.downcast_ref::<ResendCooldownError>(),
+        Some(ResendCooldownError::CapacityExceeded)
+    ));
+    // Verify nothing was silently persisted for overflow subject.
+    assert_eq!(
+        cooldown
+            .status_at("subj_overflow", t0 + 2_000)
+            .await
+            .unwrap()
+            .sends_in_last_hour,
+        0
+    );
+
+    // Once active subjects expire past the 1-hour window, capacity is reclaimed lazily on insert.
+    let reclaimed = cooldown
+        .record_send_at("subj_after_expiry", t0 + 3_602_000)
+        .await
+        .unwrap();
+    assert_eq!(reclaimed.sends_in_last_hour, 1);
+}
+
+#[tokio::test]
+async fn resend_cooldown_storage_key_reports_utf8_byte_limit() {
+    let cooldown = ResendCooldown::in_memory(ResendCooldownConfig::default());
+    let t0 = 1_700_000_000_000_i64;
+
+    // 256 ASCII bytes succeeds; 257 fails.
+    assert!(cooldown.status_at(&"a".repeat(256), t0).await.is_ok());
+    let ascii_err = cooldown.status_at(&"a".repeat(257), t0).await.unwrap_err();
+    assert!(ascii_err.to_string().contains("1..=256 UTF-8 bytes"));
+
+    // 64 4-byte emoji = 256 UTF-8 bytes succeeds; 65 = 260 UTF-8 bytes fails with UTF-8 byte error.
+    assert!(cooldown.status_at(&"🔑".repeat(64), t0).await.is_ok());
+    let utf8_err = cooldown.status_at(&"🔑".repeat(65), t0).await.unwrap_err();
+    assert!(utf8_err.to_string().contains("1..=256 UTF-8 bytes"));
+}
+
+#[test]
+fn redact_error_text_preserves_valid_json_for_non_string_sensitive_values() {
+    let input = concat!(
+        r#"{"code":429,"secret":true,"token":null,"password":["a","b"],"#,
+        r#""api_key":{"nested":1},"email":"alice@example.com","#,
+        r#""ok":true,"status":200,"count":3,"meta":{"msg":"Bearer sk_live_abc for bob@acme.io"}}"#,
+        "\n"
+    );
+    let scrubbed = redact_error_text(input);
+    assert!(scrubbed.ends_with('\n'));
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&scrubbed).expect("redacted JSON must remain valid JSON");
+    assert_eq!(parsed["code"], "[redacted]");
+    assert_eq!(parsed["secret"], "[redacted]");
+    assert_eq!(parsed["token"], "[redacted]");
+    assert_eq!(parsed["password"], "[redacted]");
+    assert_eq!(parsed["api_key"], "[redacted]");
+    assert_eq!(parsed["email"], "[redacted]");
+
+    // Unrelated fields retain original JSON types.
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
+    assert_eq!(parsed["status"], serde_json::json!(200));
+    assert_eq!(parsed["count"], serde_json::json!(3));
+
+    // Nested string fields still get plain-text secret/email scrubbing.
+    let nested_msg = parsed["meta"]["msg"].as_str().unwrap();
+    assert!(!nested_msg.contains("sk_live_abc"));
+    assert!(!nested_msg.contains("bob@acme.io"));
+    assert!(nested_msg.contains("[redacted]"));
+    assert!(nested_msg.contains("[redacted-email]"));
+}
+
+#[test]
+fn redacting_make_writer_preserves_make_writer_for_metadata_routing() {
+    #[derive(Clone, Default)]
+    struct LevelRouter {
+        errors: Arc<Mutex<Vec<u8>>>,
+        infos: Arc<Mutex<Vec<u8>>>,
+    }
+    struct VecWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for VecWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for LevelRouter {
+        type Writer = VecWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            VecWriter(Arc::clone(&self.infos))
+        }
+        fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+            if *meta.level() == tracing::Level::ERROR {
+                VecWriter(Arc::clone(&self.errors))
+            } else {
+                VecWriter(Arc::clone(&self.infos))
+            }
+        }
+    }
+
+    let router = LevelRouter::default();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(RedactingMakeWriter::new(router.clone())),
+    );
+
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::error!("error with sk_live_secret1");
+        tracing::info!("info with alice@example.com");
+    });
+
+    let err_log = String::from_utf8(router.errors.lock().unwrap().clone()).unwrap();
+    let info_log = String::from_utf8(router.infos.lock().unwrap().clone()).unwrap();
+    assert!(err_log.contains("[redacted]"));
+    assert!(!err_log.contains("sk_live_secret1"));
+    assert!(!err_log.contains("info with"));
+    assert!(info_log.contains("[redacted-email]"));
+    assert!(!info_log.contains("alice@example.com"));
+    assert!(!info_log.contains("error with"));
+}
+
+#[test]
+fn redacting_writer_propagates_flush_errors_resumes_partial_writes_and_tracks_drop_failures() {
+    #[derive(Clone)]
+    struct FlakySink {
+        state: Arc<Mutex<FlakyState>>,
+    }
+    struct FlakyState {
+        calls: usize,
+        fail_first: bool,
+        partial_on_second: Option<usize>,
+        always_fail: bool,
+        written: Vec<u8>,
+    }
+    struct FlakyWriter(Arc<Mutex<FlakyState>>);
+    impl Write for FlakyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut st = self.0.lock().unwrap();
+            st.calls += 1;
+            if st.always_fail {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"));
+            }
+            if st.fail_first && st.calls == 1 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "first fail"));
+            }
+            if let Some(limit) = st.partial_on_second.take() {
+                let n = limit.min(buf.len());
+                st.written.extend_from_slice(&buf[..n]);
+                return Ok(n);
+            }
+            if st.calls == 3 && !st.written.is_empty() && st.fail_first {
+                // Fail after partial write to ensure retry resumes without duplicating prefix.
+                st.fail_first = false;
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "mid fail"));
+            }
+            st.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for FlakySink {
+        type Writer = FlakyWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            FlakyWriter(Arc::clone(&self.state))
+        }
+    }
+
+    // 1. Explicit flush propagates BrokenPipe, preserves pending bytes, resumes partial write
+    //    without duplicating already-written prefix, and succeeds on retry.
+    let sink = FlakySink {
+        state: Arc::new(Mutex::new(FlakyState {
+            calls: 0,
+            fail_first: true,
+            partial_on_second: Some(5),
+            always_fail: false,
+            written: Vec::new(),
+        })),
+    };
+    let mw = RedactingMakeWriter::new(sink.clone());
+    let mut writer = mw.make_writer();
+    writer.write_all(b"failed with sk_live_secret123").unwrap();
+
+    // First flush fails with BrokenPipe.
+    let err1 = writer.flush().unwrap_err();
+    assert_eq!(err1.kind(), io::ErrorKind::BrokenPipe);
+
+    // Second flush writes 5 bytes, then third write call returns BrokenPipe.
+    let err2 = writer.flush().unwrap_err();
+    assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+
+    // Third flush completes the remaining bytes without duplicating the first 5 bytes.
+    writer.flush().unwrap();
+    drop(writer);
+
+    let final_output = String::from_utf8(sink.state.lock().unwrap().written.clone()).unwrap();
+    assert_eq!(final_output, "failed with [redacted]");
+
+    // 2. Drop failure is observable via counter and callback.
+    let always_broken = FlakySink {
+        state: Arc::new(Mutex::new(FlakyState {
+            calls: 0,
+            fail_first: false,
+            partial_on_second: None,
+            always_fail: true,
+            written: Vec::new(),
+        })),
+    };
+    let drop_counter = Arc::new(AtomicU64::new(0));
+    let callback_hits = Arc::new(AtomicU64::new(0));
+    let cb_hits_clone = Arc::clone(&callback_hits);
+    let mw_broken = RedactingMakeWriter::new(always_broken)
+        .with_drop_error_counter(Arc::clone(&drop_counter))
+        .with_on_drop_error(move |err| {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                cb_hits_clone.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    {
+        let mut w = mw_broken.make_writer();
+        w.write_all(b"secret=abc").unwrap();
+    }
+    assert_eq!(drop_counter.load(Ordering::Relaxed), 1);
+    assert_eq!(mw_broken.drop_error_count(), 1);
+    assert_eq!(callback_hits.load(Ordering::Relaxed), 1);
 }
